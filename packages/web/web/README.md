@@ -124,7 +124,7 @@ const fetchOffered = await ctx.web.fetchReady('deepseek-official')
 
 ### Failures and recovery
 
-Failures throw `WebError` with a stable, machine-routable code; the message adds detail such as the missing provider id or the ambiguous candidate set. Callers route on the code and decide how to degrade. To change which backend a call uses, reconfigure the pinned id, mount or unmount providers, or fix the provider's configuration so its availability check passes.
+Failures throw `WebError` with a stable, machine-routable code; the message adds detail such as the missing provider id or the ambiguous candidate set. A provider's own failure that is not already a `HarnessError` is reported as `WEB_PROVIDER_ERROR` with the provider error as `cause`, so a tool result keeps a code. Callers route on the code and decide how to degrade. To change which backend a call uses, reconfigure the pinned id, mount or unmount providers, or fix the provider's configuration so its availability check passes.
 
 -----
 

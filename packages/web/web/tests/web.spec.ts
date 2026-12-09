@@ -252,6 +252,42 @@ describe('WebRuntime execution resolution', () => {
     expect(result.sources).toEqual([{ url: 'https://a' }])
   })
 
+  it('reports a provider\'s plain failure as WEB_PROVIDER_ERROR with the original as cause', async () => {
+    const { web } = await mountWeb()
+    const cause = new Error('backend exploded')
+    web.registerSearchProvider(makeSearchProvider('exa', available, () => Promise.reject(cause)))
+    await expect(web.search({ query: 'q' })).rejects.toMatchObject({
+      name: 'WebError',
+      code: 'WEB_PROVIDER_ERROR',
+      cause,
+      message: expect.stringContaining('backend exploded'),
+    })
+  })
+
+  it('keeps a provider\'s HarnessError as it is', async () => {
+    const { web } = await mountWeb()
+    const failure = new WebError('quota exhausted', 'WEB_PROVIDER_QUOTA')
+    web.registerSearchProvider(makeSearchProvider('exa', available, () => Promise.reject(failure)))
+    await expect(web.search({ query: 'q' })).rejects.toBe(failure)
+  })
+
+  it('passes an AbortError through unchanged', async () => {
+    const { web } = await mountWeb()
+    const failure = new Error('cancelled')
+    failure.name = 'AbortError'
+    web.registerSearchProvider(makeSearchProvider('exa', available, () => Promise.reject(failure)))
+    await expect(web.search({ query: 'q' })).rejects.toBe(failure)
+  })
+
+  it('passes the provider failure through unchanged when the signal is already aborted', async () => {
+    const { web } = await mountWeb()
+    const failure = new Error('interrupted')
+    web.registerSearchProvider(makeSearchProvider('exa', available, () => Promise.reject(failure)))
+    const controller = new AbortController()
+    controller.abort()
+    await expect(web.search({ query: 'q' }, controller.signal)).rejects.toBe(failure)
+  })
+
   it('propagates the abort signal to the provider', async () => {
     const { web } = await mountWeb()
     const seen: (AbortSignal | undefined)[] = []
@@ -373,6 +409,17 @@ describe('WebRuntime fetch capability', () => {
     const result = await web.fetch({ url: 'https://example.com' })
     expect(result.body.content).toBe('http')
     expect(result.statusCode).toBe(200)
+  })
+
+  it('reports a fetch provider\'s plain failure as WEB_PROVIDER_ERROR with the original as cause', async () => {
+    const { web } = await mountWeb()
+    const cause = new Error('fetch backend exploded')
+    web.registerFetchProvider({ id: 'http', available: () => available, fetch: () => Promise.reject(cause) })
+    await expect(web.fetch({ url: 'https://example.com' })).rejects.toMatchObject({
+      name: 'WebError',
+      code: 'WEB_PROVIDER_ERROR',
+      cause,
+    })
   })
 
   it('throws WEB_PROVIDER_UNAVAILABLE for fetch when no fetch provider is registered', async () => {

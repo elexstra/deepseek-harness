@@ -8,6 +8,7 @@
  */
 
 import { Context, type Volatile } from '@deepseek-ai/cordis'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import { Remote, TypertRemoteService } from '@deepseek-ai/dsh-typert-protocol'
 import z from '@deepseek-ai/schemastery'
 import type {
@@ -198,14 +199,16 @@ export class WebRuntime extends TypertRemoteService {
   /**
    * Run one search through the selected provider. Resolves the provider at call
    * time with the selection rules above; throws {@link WebError} when the
-   * capability cannot run. The seam enforces `request.maxResults` on the result:
-   * if the provider over-returns, `sources[]` is truncated and `truncated` set.
+   * capability cannot run, and reports a provider's own failure as
+   * {@link WebError} `WEB_PROVIDER_ERROR` with the provider error as `cause`.
+   * The seam enforces `request.maxResults` on the result: if the provider
+   * over-returns, `sources[]` is truncated and `truncated` set.
    * @param request - the query, the optional result limit, and the route of the model request the search serves.
    * @param signal - optional cancellation signal forwarded to the provider.
    * @returns the provider's results, capped to `request.maxResults`.
    */
   async search(request: WebSearchRequest, signal?: AbortSignal): Promise<WebSearchResult> {
-    const result = await this.selectSearchProvider(request.llmProvider).search(request, signal)
+    const result = await runProvider('search', signal, () => this.selectSearchProvider(request.llmProvider).search(request, signal))
     return capSources(result, request.maxResults)
   }
 
@@ -241,13 +244,15 @@ export class WebRuntime extends TypertRemoteService {
   /**
    * Retrieve one URL through the selected provider. Resolves the provider at
    * call time with the selection rules above; throws {@link WebError} when the
-   * capability cannot run. A non-2xx response is a result, not a throw.
+   * capability cannot run, and reports a provider's own failure as
+   * {@link WebError} `WEB_PROVIDER_ERROR` with the provider error as `cause`.
+   * A non-2xx response is a result, not a throw.
    * @param request - the URL plus retrieval options.
    * @param signal - optional cancellation signal forwarded to the provider.
    * @returns the retrieval outcome; non-2xx responses resolve descriptively.
    */
   async fetch(request: WebFetchRequest, signal?: AbortSignal): Promise<WebFetchResult> {
-    return await this.selectFetchProvider().fetch(request, signal)
+    return await runProvider('fetch', signal, () => this.selectFetchProvider().fetch(request, signal))
   }
 
   /**
@@ -326,6 +331,30 @@ function resolveProvider<P extends ResolvableProvider>(selection: Selection<P>):
     throw new WebError(`multiple usable web providers are registered (${ids}); configure one explicitly`, 'WEB_PROVIDER_AMBIGUOUS')
   }
   return single
+}
+
+/**
+ * Run one provider operation and report its failure as the seam's own error.
+ *
+ * A provider's failure that is not already a `HarnessError` becomes
+ * {@link WebError} `WEB_PROVIDER_ERROR` with the original error as `cause`, so
+ * a tool result keeps a structured code instead of losing it at the seam. A
+ * `HarnessError` keeps its class and code, and cancellation stays untouched:
+ * the tool registry identifies it by the abort signal or an `AbortError` name.
+ * @param operation - the web operation, named in the wrapper message.
+ * @param signal - the cancellation signal forwarded to the provider.
+ * @param call - the provider call, including provider selection.
+ * @returns the provider's value.
+ */
+async function runProvider<T>(operation: 'search' | 'fetch', signal: AbortSignal | undefined, call: () => Promise<T>): Promise<T> {
+  try {
+    return await call()
+  } catch (error) {
+    if (error instanceof HarnessError) throw error
+    if (signal?.aborted === true || (error instanceof Error && error.name === 'AbortError')) throw error
+    const detail = error instanceof Error ? error.message : String(error)
+    throw new WebError(`web ${operation} provider failed: ${detail}`, 'WEB_PROVIDER_ERROR', { cause: error })
+  }
 }
 
 /** Enforce `maxResults` on a search result: truncate `sources[]` and flag it. */
