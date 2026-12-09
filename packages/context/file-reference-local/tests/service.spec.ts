@@ -190,6 +190,18 @@ describe('LocalFileReferenceService', () => {
     expect(list).toHaveBeenCalledTimes(2)
   })
 
+  it('treats a synchronous fiber disposal as settled instead of reading catch on undefined', async () => {
+    const ctx = await harness()
+    const fiber = ctx.plugin(LocalFileReferenceService)
+    await fiber
+    const warn = vi.spyOn(ctx.logger, 'warn').mockImplementation(() => {})
+    vi.spyOn(ctx, 'inject').mockReturnValueOnce({ dispose: () => undefined } as never)
+    const { dispose } = await stubAgent(ctx, 'sync-cleanup')
+    await dispose()
+    expect(warn.mock.calls.map(args => args.join(' ')).filter(text => text.includes("reading 'catch'"))).toEqual([])
+    await expect(fiber.dispose()).resolves.toBeUndefined()
+  })
+
   it('logs rejected prompt cleanup without failing service teardown', async () => {
     const ctx = await harness()
     const fiber = ctx.plugin(LocalFileReferenceService)
