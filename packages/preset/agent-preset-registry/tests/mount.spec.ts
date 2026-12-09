@@ -10,7 +10,7 @@ import {
 } from '@deepseek-ai/dsh-app-boot'
 import { createScope } from '@deepseek-ai/dsh-scope'
 import { expect, it, onTestFinished } from 'vitest'
-import { harness, declare } from './harness.ts'
+import { harness, declare, plugin } from './harness.ts'
 import { auditRows, mountPreset, type PresetMount } from '../src/mount.ts'
 import { activeCompositionModules, mountedCompositionRows } from '../src/composition-inventory.ts'
 
@@ -58,6 +58,31 @@ it('preserves individual causes of import and plugin failures', async () => {
     'aggregate (cordis:aggregateFailure): aggregate rejection\n- first member\n- wrapped member\n  - nested member',
   ], pending: [] })
   await expect(mountPreset(ctx, 'unscoped', [])).rejects.toThrow('requires a scope')
+})
+
+it('reports each mount rejection as an AgentPresetMountError with its own code', async () => {
+  const ctx = await harness()
+  onTestFinished(() => ctx.fiber.dispose())
+  await expect(mountPreset(ctx, 'unscoped', [])).rejects.toMatchObject({
+    name: 'AgentPresetMountError',
+    code: 'AGENT_PRESET_SCOPE_REQUIRED',
+  })
+  await ctx.plugin({ inject: ['loader'], async apply(owner: Context) {
+    const broken = createScope(owner, {})
+    onTestFinished(() => broken.dispose())
+    await expect(mountPreset(broken.ctx, 'broken', [{ id: 'missing', name: 'cordis:missingBuiltin' }])).rejects.toMatchObject({
+      name: 'AgentPresetMountError',
+      code: 'AGENT_PRESET_MOUNT_FAILED',
+    })
+    const leaking = createScope(owner, {})
+    onTestFinished(() => leaking.dispose())
+    await expect(mountPreset(leaking.ctx, 'leaking', [
+      { id: 'global', name: plugin('global-service'), config: { service: 'globalFixtureService', label: 'global' } },
+    ])).rejects.toMatchObject({
+      name: 'AgentPresetMountError',
+      code: 'AGENT_PRESET_SERVICE_LEAK',
+    })
+  } })
 })
 
 it('does not replace the declaring Loader entry subtree or persist runtime tree changes', async () => {

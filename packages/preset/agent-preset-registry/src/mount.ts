@@ -2,8 +2,33 @@
 import { Context, type Fiber } from '@deepseek-ai/cordis'
 import { EntryTree, type EntryChange, type EntryOptions } from '@deepseek-ai/cordis-plugin-loader'
 import { prepareProfileEntries } from '@deepseek-ai/dsh-app-boot'
+import { HarnessError } from '@deepseek-ai/dsh-error'
 import type { PresetDefinition } from './definition.ts'
 import { scopeOf, type ScopeKey } from '@deepseek-ai/dsh-scope'
+
+/** Every machine-routable preset mount failure. */
+export const AGENT_PRESET_MOUNT_ERROR_CODES = [
+  'AGENT_PRESET_SCOPE_REQUIRED',
+  'AGENT_PRESET_MOUNT_FAILED',
+  'AGENT_PRESET_SERVICE_LEAK',
+] as const
+
+/** One preset mount failure code. */
+export type AgentPresetMountErrorCode = typeof AGENT_PRESET_MOUNT_ERROR_CODES[number]
+
+/**
+ * Typed failure for mounting one preset revision: the mount needs a scope, its
+ * rows failed to load, or its services leaked into the root realm.
+ */
+export class AgentPresetMountError extends HarnessError {
+  override readonly code: AgentPresetMountErrorCode
+
+  constructor(message: string, code: AgentPresetMountErrorCode, options?: ErrorOptions) {
+    super(message, code, options)
+    this.name = 'AgentPresetMountError'
+    this.code = code
+  }
+}
 
 /** In-memory Loader tree; only the profile configuration editor persists definitions. */
 class PresetTree extends EntryTree {
@@ -202,15 +227,15 @@ function mountDetail(error: unknown): string {
  * @returns The live tree; scope disposal owns its teardown.
  */
 export async function mountPreset(ctx: Context, id: string, plugins: PresetDefinition['plugins']): Promise<PresetMount> {
-  if (scopeOf(ctx) === undefined) throw new Error('agent-preset: mounting requires a scope')
+  if (scopeOf(ctx) === undefined) throw new AgentPresetMountError('agent-preset: mounting requires a scope', 'AGENT_PRESET_SCOPE_REQUIRED')
   await ctx.fiber.await()
   const tree = new PresetTree(ctx)
   ctx.effect(() => () =>{  tree.root.stop() }, 'agent-preset.tree')
   await tree.root.update(prepareProfileEntries(ctx, plugins as EntryOptions[], ctx.baseUrl))
   const audit = await auditRows(tree)
   const leaked = leakedServices(ctx, ctx.fiber)
-  if (audit.failed.length > 0) throw new Error(audit.failed.join('\n'))
-  if (leaked.length > 0) throw new Error(`Preset services require isolate realms: ${leaked.join(', ')}`)
+  if (audit.failed.length > 0) throw new AgentPresetMountError(audit.failed.join('\n'), 'AGENT_PRESET_MOUNT_FAILED')
+  if (leaked.length > 0) throw new AgentPresetMountError(`Preset services require isolate realms: ${leaked.join(', ')}`, 'AGENT_PRESET_SERVICE_LEAK')
   const mount = { presetId: id, fiber: ctx.fiber, tree, key: scopeOf(ctx) }
   return mount
 }
