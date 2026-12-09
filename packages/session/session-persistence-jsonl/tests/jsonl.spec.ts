@@ -2,7 +2,7 @@ import { type MessageId, createMessage } from '@deepseek-ai/dsh-llm'
 import { brandString } from '@deepseek-ai/dsh-brand'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { Context } from '@deepseek-ai/cordis'
-import { appendFile, mkdtemp, mkdir, open, rm, readFile, writeFile, readdir, stat, symlink, utimes } from 'node:fs/promises'
+import { appendFile, mkdtemp, mkdir, open, rm, readFile, writeFile, readdir, rename, stat, symlink, utimes } from 'node:fs/promises'
 import type { FileHandle } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { dirname, join, relative, resolve } from 'node:path'
@@ -854,6 +854,84 @@ describe('JsonlSessionPersistence: immutable format generations', () => {
       name: 'SessionFormatUnsupportedError',
     })
   })
+
+  it('re-resolves a memoized generation from its own Session directory only', async () => {
+    const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
+    const target = meta('memoized-hit', '/work-a')
+    await writeLog(ctx.sessionPersistence, target, oneTurnLog())
+    await writeLog(ctx.sessionPersistence, meta('memoized-other', '/work-b'), oneTurnLog())
+    await persistence.resolveCurrentLog(target.id)
+
+    listingProbe.paths.length = 0
+    listingProbe.active = true
+    try {
+      await expect(persistence.resolveCurrentLog(target.id)).resolves.toBe(rawLogPath(root, target.cwd, target.id))
+    } finally {
+      listingProbe.active = false
+    }
+    expect(listingProbe.paths).toEqual([sessionDir(root, target.cwd, target.id)])
+  })
+
+  it('misses the memoized generation when a newer one appears', async () => {
+    const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
+    const target = meta('memoized-rotation', '/work')
+    await writeLog(ctx.sessionPersistence, target, oneTurnLog())
+    await expect(persistence.resolveCurrentLog(target.id)).resolves.toBe(rawLogPath(root, target.cwd, target.id))
+
+    const newer = generationLogPath(root, target.cwd, target.id, SESSION_FORMAT_VERSION + 1, 'none')
+    await writeFile(newer, `${JSON.stringify({ ...toHeaderLine(target), version: SESSION_FORMAT_VERSION + 1 })}\n`)
+    await expect(persistence.resolveCurrentLog(target.id)).rejects.toMatchObject({
+      name: 'SessionFormatUnsupportedError',
+    })
+  })
+
+  it('misses the memoized generation when its Session directory is removed', async () => {
+    const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
+    const target = meta('memoized-removal', '/work')
+    await writeLog(ctx.sessionPersistence, target, oneTurnLog())
+    await expect(persistence.resolveCurrentLog(target.id)).resolves.toBe(rawLogPath(root, target.cwd, target.id))
+
+    await rm(sessionDir(root, target.cwd, target.id), { recursive: true, force: true })
+    await expect(persistence.resolveCurrentLog(target.id)).resolves.toBeUndefined()
+  })
+
+  it('misses the memoized generation when the Session moves to another project directory', async () => {
+    const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
+    const target = meta('memoized-moved', '/work-a')
+    await writeLog(ctx.sessionPersistence, target, oneTurnLog())
+    await expect(persistence.resolveCurrentLog(target.id)).resolves.toBe(rawLogPath(root, '/work-a', target.id))
+
+    const destination = sessionDir(root, '/work-b', target.id)
+    await mkdir(dirname(destination), { recursive: true })
+    await rename(sessionDir(root, '/work-a', target.id), destination)
+    await expect(persistence.resolveCurrentLog(target.id)).resolves.toBe(rawLogPath(root, '/work-b', target.id))
+  })
+
+  it('bounds the memoized generations to the most recently resolved ids', async () => {
+    const persistence = ctx.sessionPersistence as SessionPersistence & JsonlHandleStorage
+    const ids = Array.from({ length: 65 }, (_, index) => brandString<SessionId>(`memoized-bound-${index}`))
+    // Seed the stored logs directly (resolution reads directories, not bodies) and
+    // keep two project directories so a full scan stays cheap yet distinguishable.
+    for (const [index, id] of ids.entries()) {
+      const target = meta(id, index % 2 === 0 ? '/work-a' : '/work-b')
+      const path = rawLogPath(root, target.cwd, target.id)
+      await mkdir(dirname(path), { recursive: true })
+      await writeFile(path, `${JSON.stringify(toHeaderLine(target))}\n`)
+    }
+    for (const id of ids) await persistence.resolveCurrentLog(id)
+
+    listingProbe.paths.length = 0
+    listingProbe.active = true
+    try {
+      await persistence.resolveCurrentLog(ids[0]!)
+    } finally {
+      listingProbe.active = false
+    }
+    // The least recently resolved id was evicted, so the resolution re-reads its
+    // Session directory under both project directories instead of only the memoized one.
+    const rescanned = listingProbe.paths.filter(path => path.endsWith(encodeSegment(ids[0]!)))
+    expect(rescanned).toHaveLength(2)
+  }, 30_000)
 
   it('singleflights concurrent historical reads and keeps service flush read-only', async () => {
     const header = meta('released-v0-source-drift', '/work')

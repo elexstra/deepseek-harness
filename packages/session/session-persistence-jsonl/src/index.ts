@@ -79,6 +79,13 @@ export type { JsonlCompression } from './format.ts'
  */
 const COLD_LOG_MEMO_MAX_ENTRIES = 2
 
+/**
+ * Internal resolution-reuse policy, not deployment configuration: one entry per
+ * Session id that a caller resolves repeatedly (a handle's paginated reads), so
+ * a working set of a few dozen Sessions stays a few kilobytes.
+ */
+const RESOLVED_LOG_MEMO_MAX_ENTRIES = 64
+
 const DEFAULT_COMPRESSION: JsonlCompression = 'zstd'
 /**
  * Internal scheduling constant, not deployment configuration: balance
@@ -376,6 +383,15 @@ export class JsonlSessionPersistence extends SessionPersistence {
    * reuses the path-identity check its first read passed.
    */
   private listedHeaders = new Map<string, ListedHeader>()
+  /**
+   * Bounded LRU of the authoritative generation resolved for one Session id. A
+   * hit re-selects the generation in the memoized Session directory only, so an
+   * append keeps the entry while a rotation, deletion, or replacement misses and
+   * re-scans every project directory. The cross-project checks findLog performs
+   * (duplicate ids, flat artifacts, the other encoding) therefore run on a full
+   * scan -- `list()` or any miss -- not on a hit.
+   */
+  private readonly resolvedLogMemo = new Map<SessionId, ResolvedJsonlGeneration>()
   /** One joinable decode/migration operation per selected historical Session file revision. */
   private readonly migrationPreparations = new Map<SessionId, MigrationPreparation>()
 
@@ -1698,6 +1714,8 @@ export class JsonlSessionPersistence extends SessionPersistence {
 
   /** Find the unique authoritative generation for an id across project directories. */
   private async findLog(id: SessionId, signal?: AbortSignal): Promise<ResolvedJsonlGeneration | undefined> {
+    const memoized = await this.reuseResolvedLog(id, signal)
+    if (memoized !== undefined) return memoized
     const matches: ResolvedJsonlGeneration[] = []
     for (const project of await this.listProjectDirs(signal)) {
       signal?.throwIfAborted()
@@ -1711,7 +1729,35 @@ export class JsonlSessionPersistence extends SessionPersistence {
       throw new Error(`duplicate JSONL session id "${id}" appears in multiple project directories`)
     }
     signal?.throwIfAborted()
-    return matches[0]
+    const selected = matches[0]
+    if (selected !== undefined) this.memoizeResolvedLog(id, selected)
+    return selected
+  }
+
+  /** Reuse one resolved generation while its Session directory still selects it. */
+  private async reuseResolvedLog(id: SessionId, signal?: AbortSignal): Promise<ResolvedJsonlGeneration | undefined> {
+    const memoized = this.resolvedLogMemo.get(id)
+    if (memoized === undefined) return undefined
+    signal?.throwIfAborted()
+    const selected = await this.resolveGenerationInDirectory(dirname(memoized.sourcePath), signal)
+    if (selected?.sourcePath !== memoized.sourcePath) {
+      this.resolvedLogMemo.delete(id)
+      return undefined
+    }
+    // Refresh LRU position: the most recently used entry is evicted last.
+    this.resolvedLogMemo.delete(id)
+    this.resolvedLogMemo.set(id, memoized)
+    return memoized
+  }
+
+  /** Insert one resolved generation into the bounded resolution memo. */
+  private memoizeResolvedLog(id: SessionId, selected: ResolvedJsonlGeneration): void {
+    this.resolvedLogMemo.delete(id)
+    this.resolvedLogMemo.set(id, selected)
+    for (const oldest of this.resolvedLogMemo.keys()) {
+      if (this.resolvedLogMemo.size <= RESOLVED_LOG_MEMO_MAX_ENTRIES) break
+      this.resolvedLogMemo.delete(oldest)
+    }
   }
 
   /** Require an existing configured root to be a readable directory. */
